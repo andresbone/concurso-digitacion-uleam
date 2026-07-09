@@ -16,6 +16,7 @@ export default function AdminPage() {
   const [newTextType, setNewTextType] = useState('classification');
   const [newTextTitle, setNewTextTitle] = useState('');
   const [activeTab, setActiveTab] = useState('sessions'); // sessions -> texts
+  const [isClosingClassifications, setIsClosingClassifications] = useState(false);
 
   const judgePassword = process.env.NEXT_PUBLIC_JUDGE_PASSWORD || 'ULEAM2025';
 
@@ -47,7 +48,8 @@ export default function AdminPage() {
           created_at,
           participants (
             id,
-            nickname
+            nickname,
+            banned
           ),
           texts (
             title
@@ -212,6 +214,97 @@ export default function AdminPage() {
     document.body.removeChild(link);
   };
 
+  // Publicar finalistas calculando el TOP 4 y empates
+  const handlePublishFinalists = async () => {
+    if (sessions.length === 0) return;
+    if (!confirm('¿Estás seguro de que deseas cerrar las clasificatorias y habilitar la final para el TOP 4 (y sus empates)?')) return;
+    setIsClosingClassifications(true);
+    try {
+      // 1. Obtener todas las sesiones de clasificación completadas y validadas
+      const { data: classSessions, error } = await supabase
+        .from('test_sessions')
+        .select('participant_id, score, round, validated, completed')
+        .in('round', ['classification_1', 'classification_2'])
+        .eq('completed', true)
+        .eq('validated', true);
+        
+      if (error) throw error;
+
+      // 2. Agrupar por participante y obtener su mejor intento por ronda
+      const bestScoresMap = {};
+      classSessions.forEach((s) => {
+        const scoreVal = parseFloat(s.score) || 0;
+        const pid = s.participant_id;
+        if (!bestScoresMap[pid]) {
+          bestScoresMap[pid] = { classification_1: 0, classification_2: 0 };
+        }
+        if (s.round === 'classification_1') {
+          bestScoresMap[pid].classification_1 = Math.max(bestScoresMap[pid].classification_1, scoreVal);
+        } else if (s.round === 'classification_2') {
+          bestScoresMap[pid].classification_2 = Math.max(bestScoresMap[pid].classification_2, scoreVal);
+        }
+      });
+
+      // 3. Calcular la sumatoria de clasificatorias 1 y 2
+      const sortedBestScores = Object.keys(bestScoresMap).map((id) => ({
+        participant_id: id,
+        score: bestScoresMap[id].classification_1 + bestScoresMap[id].classification_2
+      })).sort((a, b) => b.score - a.score);
+
+      if (sortedBestScores.length === 0) {
+        alert('No hay puntuaciones de clasificación validadas por los jueces para procesar.');
+        return;
+      }
+
+      // 4. Seleccionar TOP 4 considerando empates
+      let finalistsLimit = 4;
+      if (sortedBestScores.length > 4) {
+        const thresholdScore = sortedBestScores[3].score;
+        finalistsLimit = sortedBestScores.filter(item => item.score >= thresholdScore).length;
+      }
+      const finalists = sortedBestScores.slice(0, Math.max(4, finalistsLimit));
+
+      // 5. Pre-autorizar las sesiones de ronda final
+      const inserts = [];
+      for (const f of finalists) {
+        const { data: exists, error: checkError } = await supabase
+          .from('test_sessions')
+          .select('id')
+          .eq('participant_id', f.participant_id)
+          .eq('round', 'final')
+          .maybeSingle();
+
+        if (checkError) throw checkError;
+
+        if (!exists) {
+          inserts.push({
+            participant_id: f.participant_id,
+            round: 'final',
+            completed: false,
+            validated: false,
+            wpm: 0,
+            accuracy: 0,
+            score: 0
+          });
+        }
+      }
+
+      if (inserts.length > 0) {
+        const { error: insertError } = await supabase.from('test_sessions').insert(inserts);
+        if (insertError) throw insertError;
+        alert(`¡Finalistas publicados con éxito! Se habilitó la final para ${inserts.length} participantes.`);
+      } else {
+        alert('Los finalistas ya habían sido publicados anteriormente.');
+      }
+      await loadAdminData();
+    } catch (err) {
+      console.error('Error al publicar finalistas:', err);
+      alert('Error al publicar finalistas.');
+    } finally {
+      setIsClosingClassifications(false);
+    }
+  };
+
   // Pantalla de Login de Juez
   if (!isAuthenticated) {
     return (
@@ -314,13 +407,22 @@ export default function AdminPage() {
                 <h3 className="text-lg font-bold">Listado de Pruebas Realizadas</h3>
                 <p className="text-xs text-slate-400 mt-0.5">Audite las alertas anti-trampa y valide los resultados del concurso.</p>
               </div>
-              <button
-                onClick={exportToCSV}
-                disabled={sessions.length === 0}
-                className="px-4 py-2 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white font-bold rounded-lg text-xs shadow-md transition-all cursor-pointer disabled:opacity-50"
-              >
-                📥 Exportar CSV
-              </button>
+              <div className="flex gap-2">
+                <button
+                  onClick={handlePublishFinalists}
+                  disabled={sessions.length === 0 || isClosingClassifications}
+                  className="px-4 py-2 bg-gradient-to-r from-purple-500 to-pink-500 hover:from-purple-600 hover:to-pink-600 text-white font-bold rounded-lg text-xs shadow-md transition-all cursor-pointer disabled:opacity-50"
+                >
+                  {isClosingClassifications ? 'Publicando...' : '🏆 Publicar Finalistas (TOP 4)'}
+                </button>
+                <button
+                  onClick={exportToCSV}
+                  disabled={sessions.length === 0}
+                  className="px-4 py-2 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white font-bold rounded-lg text-xs shadow-md transition-all cursor-pointer disabled:opacity-50"
+                >
+                  📥 Exportar CSV
+                </button>
+              </div>
             </div>
 
             {loading && sessions.length === 0 ? (
@@ -353,9 +455,14 @@ export default function AdminPage() {
                       
                       return (
                         <tr key={idx} className="hover:bg-white/[0.02] transition-colors">
-                          <td className="py-3.5 px-3 font-sans font-bold text-white">
-                            {s.participants?.nickname || 'Anónimo'}
-                          </td>
+                          <td className="py-3.5 px-3 font-sans font-bold text-white flex items-center gap-2">
+                             {s.participants?.nickname || 'Anónimo'}
+                             {s.participants?.banned && (
+                               <span className="px-1.5 py-0.5 bg-red-500/20 border border-red-500/35 text-red-400 rounded text-[9px] font-extrabold uppercase tracking-wide">
+                                 Baneado
+                                </span>
+                             )}
+                           </td>
                           <td className="py-3.5 px-3 text-slate-300">
                             {s.round === 'classification_1' && 'Clasificatoria 1'}
                             {s.round === 'classification_2' && 'Clasificatoria 2'}

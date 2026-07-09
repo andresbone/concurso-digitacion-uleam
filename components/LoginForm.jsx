@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 
 /**
  * Formulario de Login con diseño Glassmorphism y validaciones de ULEAM.
@@ -13,6 +13,16 @@ import { useState } from 'react';
 export default function LoginForm({ onLogin, isLoading }) {
   const [nickname, setNickname] = useState('');
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const banMsg = sessionStorage.getItem('uleam_ban_message');
+      if (banMsg) {
+        setError(banMsg);
+        sessionStorage.removeItem('uleam_ban_message');
+      }
+    }
+  }, []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -41,7 +51,13 @@ export default function LoginForm({ onLogin, isLoading }) {
     try {
       await onLogin(trimmedNickname);
     } catch (err) {
-      setError('Error al registrar el participante. Intente con otro nombre.');
+      if (err.message === 'NICKNAME_TAKEN') {
+        setError('Este apodo ya está registrado en otro dispositivo. Elige uno diferente.');
+      } else if (err.message === 'BANNED_PARTICIPANT') {
+        setError('Este participante ha sido descalificado y suspendido permanentemente del concurso por cometer una infracción.');
+      } else {
+        setError('Error al registrar el participante. Intente con otro nombre.');
+      }
       console.error(err);
     }
   };
@@ -51,20 +67,20 @@ export default function LoginForm({ onLogin, isLoading }) {
       <div className="bg-white/5 backdrop-blur-lg border border-white/10 rounded-2xl p-8 shadow-2xl transition-all duration-300 hover:shadow-cyan-500/10 hover:border-white/20">
         <div className="text-center mb-8">
           <div className="inline-block px-3 py-1 text-xs font-semibold text-cyan-400 bg-cyan-400/10 border border-cyan-400/20 rounded-full mb-3 uppercase tracking-wider">
-            ULEAM - FACCI
+            ULEAM - Jornada Académica 2026
           </div>
           <h2 className="text-3xl font-extrabold text-white tracking-tight">
             Concurso de Digitación
           </h2>
           <p className="text-slate-400 text-sm mt-2">
-            Ingresa tu nombre o apodo para comenzar la prueba
+            Registra tu usuario para comenzar la prueba
           </p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-6">
           <div>
             <label htmlFor="nickname" className="block text-xs font-semibold text-slate-300 uppercase tracking-wider mb-2">
-              Apodo del Participante
+              Usuario
             </label>
             <input
               id="nickname"
@@ -99,14 +115,27 @@ export default function LoginForm({ onLogin, isLoading }) {
                 <span>Registrando...</span>
               </div>
             ) : (
-              'Ingresar al Concurso'
+              'Ingresar'
             )}
           </button>
         </form>
+
+        <div className="mt-6 pt-6 border-t border-white/10 text-[11px] text-slate-400 space-y-2.5">
+          <h3 className="font-bold text-slate-300 uppercase tracking-wider text-[10px]">⚠️ Normas y Prohibiciones</h3>
+          <p className="leading-relaxed">Durante el concurso está estrictamente prohibido:</p>
+          <ul className="list-disc pl-4 space-y-1 font-sans">
+            <li>Utilizar software de autocorrección o predicción de texto.</li>
+            <li>Emplear macros, automatizaciones, copiar o pegar texto.</li>
+            <li>Cambiar de pestaña/ventana.</li>
+            <li>Recibir ayuda de terceros o consultar otros sitios web.</li>
+            <li>Intercambiar dispositivos durante la competencia.</li>
+          </ul>
+          <p className="text-red-400 font-medium">El incumplimiento de estas normas resultará en la descalificación inmediata del participante.</p>
+        </div>
       </div>
 
       <div className="text-center mt-6 text-xs text-slate-500">
-        Diseñado para la Universidad Laica Eloy Alfaro de Manabí
+        Software 6to Semestre - ULEAM 2026
       </div>
     </div>
   );

@@ -14,8 +14,8 @@ import { supabase } from '../lib/supabase';
  * @param {Array<string>} props.flags - Banderas de alerta acumuladas (anti-trampas).
  * @param {function} props.onContinue - Callback para avanzar a la siguiente etapa tras la validación.
  */
-export default function ResultsScreen({ sessionId, wpm, accuracy, score, flags = [], onContinue }) {
-  const [isUnlocked, setIsUnlocked] = useState(false);
+export default function ResultsScreen({ sessionId, wpm, accuracy, score, accumulatedScore = null, flags = [], onContinue }) {
+  const [isUnlocked, setIsUnlocked] = useState(flags.length === 0);
   const [showPasswordInput, setShowPasswordInput] = useState(false);
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
@@ -94,7 +94,7 @@ export default function ResultsScreen({ sessionId, wpm, accuracy, score, flags =
           }`}>
             {isUnlocked ? (
               <svg xmlns="http://www.w3.org/2000/svg" className="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 11V7a4 4 0 118 0m-4 8v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2z" />
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
               </svg>
             ) : (
               <svg xmlns="http://www.w3.org/2000/svg" className="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -102,15 +102,15 @@ export default function ResultsScreen({ sessionId, wpm, accuracy, score, flags =
               </svg>
             )}
           </div>
-          <h2 className="text-2xl font-extrabold text-white">Resultados de la Prueba</h2>
           
-          {!isUnlocked ? (
+          
+          {flags.length > 0 && !isUnlocked ? (
             <div className="mt-3 bg-red-500/20 border border-red-500/30 rounded-lg p-3 text-red-300 text-xs font-semibold animate-pulse tracking-wide uppercase">
-              🚨 NO CIERRE ESTA VENTANA - Muestre al supervisor 🚨
+              🚨 ADVERTENCIA: Se detectó pérdida de foco - Muestre al supervisor 🚨
             </div>
           ) : (
             <div className="mt-3 bg-emerald-500/20 border border-emerald-500/30 rounded-lg p-3 text-emerald-300 text-xs font-semibold tracking-wide uppercase">
-              ✓ Prueba desbloqueada y lista para validación
+              ¡Prueba completada con éxito!
             </div>
           )}
         </div>
@@ -130,6 +130,14 @@ export default function ResultsScreen({ sessionId, wpm, accuracy, score, flags =
             <div className="text-[10px] text-cyan-300 font-semibold uppercase tracking-wider mt-1">Puntaje Final</div>
           </div>
         </div>
+
+        {/* Puntaje Acumulado (Si aplica) */}
+        {accumulatedScore !== null && accumulatedScore !== undefined && (
+          <div className="bg-gradient-to-r from-purple-500/10 to-pink-500/10 border border-purple-500/20 rounded-xl p-4 mb-6 text-center">
+            <div className="text-[10px] text-purple-300 font-bold uppercase tracking-wider">Puntaje Total</div>
+            <div className="text-3xl font-mono font-extrabold text-white mt-1">{accumulatedScore.toFixed(2)}</div>
+          </div>
+        )}
 
         {/* Alertas de Trampa Encontradas */}
         {flags.length > 0 && (
@@ -164,9 +172,9 @@ export default function ResultsScreen({ sessionId, wpm, accuracy, score, flags =
             <button
               onClick={handleValidateAndContinue}
               disabled={isSubmitting}
-              className="w-full py-4 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white font-bold rounded-xl shadow-lg shadow-emerald-500/20 transition-all duration-200 transform hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50 disabled:cursor-not-allowed"
+              className="w-full py-4 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white font-bold rounded-xl shadow-lg shadow-emerald-500/20 transition-all duration-200 transform hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
             >
-              {isSubmitting ? 'Guardando validación...' : 'Validar y Continuar'}
+              {isSubmitting ? 'Guardando...' : flags.length === 0 ? 'Continuar' : 'Validar y Continuar'}
             </button>
           ) : (
             <div className="flex flex-col items-center">

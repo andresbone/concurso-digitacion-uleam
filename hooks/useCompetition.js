@@ -34,6 +34,7 @@ export function useCompetition() {
   const login = useCallback(async (nickname) => {
     setLoading(true);
     try {
+      const REGISTERED_DICT_KEY = 'uleam_registered_participants';
       // Intentar buscar participante existente por nickname
       const { data: existing, error: fetchError } = await supabase
         .from('participants')
@@ -45,8 +46,22 @@ export function useCompetition() {
 
       let activeParticipant = existing;
 
-      if (!activeParticipant) {
-        // Crear uno nuevo si no existe
+      if (existing) {
+        // Verificar si está baneado en la base de datos
+        if (existing.banned) {
+          throw new Error('BANNED_PARTICIPANT');
+        }
+
+        // Verificar si la sesión pertenece a este mismo navegador usando el diccionario permanente
+        const dictStr = typeof window !== 'undefined' ? localStorage.getItem(REGISTERED_DICT_KEY) : null;
+        const dict = dictStr ? JSON.parse(dictStr) : {};
+        const registeredId = dict[nickname];
+
+        if (!registeredId || registeredId !== existing.id) {
+          throw new Error('NICKNAME_TAKEN');
+        }
+      } else {
+        // Crear uno nuevo si no existe y registrarlo localmente
         const { data: created, error: createError } = await supabase
           .from('participants')
           .insert([{ nickname }])
@@ -55,6 +70,11 @@ export function useCompetition() {
 
         if (createError) throw createError;
         activeParticipant = created;
+
+        const dictStr = typeof window !== 'undefined' ? localStorage.getItem(REGISTERED_DICT_KEY) : null;
+        const dict = dictStr ? JSON.parse(dictStr) : {};
+        dict[nickname] = created.id;
+        localStorage.setItem(REGISTERED_DICT_KEY, JSON.stringify(dict));
       }
 
       // Guardar en state y localStorage

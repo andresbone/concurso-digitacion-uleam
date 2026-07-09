@@ -12,12 +12,14 @@ export default function ConcursoPage() {
   const router = useRouter();
 
   // Estados locales del flujo
-  const [status, setStatus] = useState('ready'); // ready -> testing -> results -> checking_final -> qualified_status -> ranking
+  const [status, setStatus] = useState('ready'); // ready -> testing -> results -> waiting_final -> qualified_status -> ranking
   const [activeSession, setActiveSession] = useState(null);
   const [activeText, setActiveText] = useState(null);
   const [isQualified, setIsQualified] = useState(false);
   const [rankingData, setRankingData] = useState([]);
   const [dbLoading, setDbLoading] = useState(false);
+  const [isInitializing, setIsInitializing] = useState(true);
+  const [class1Score, setClass1Score] = useState(0);
   const [errorMsg, setErrorMsg] = useState('');
 
   // Tiempos oficiales del concurso (en segundos)
@@ -34,11 +36,219 @@ export default function ConcursoPage() {
     }
   }, [participant, loading, router]);
 
+  // Descalificar y banear permanentemente al participante por intento de trampa
+  const handleInstantDisqualification = useCallback(async (reason, flag) => {
+    if (!participant) return;
+    
+    const activeSessionId = activeSession?.id || localStorage.getItem('uleam_active_session_id');
+    console.warn(`Trampa detectada (${reason}). Descalificando al participante ${participant.nickname}...`);
+    
+    try {
+      if (activeSessionId) {
+        // 1. Invalidar la sesión en Supabase
+        await supabase
+          .from('test_sessions')
+          .update({
+            wpm: 0,
+            accuracy: 0,
+            score: 0,
+            completed: true,
+            flags: [flag || reason]
+          })
+          .eq('id', activeSessionId);
+      }
+      
+      // 2. Banear al participante en la tabla participants de Supabase
+      const { error: banError } = await supabase
+        .from('participants')
+        .update({ banned: true })
+        .eq('id', participant.id);
+        
+      if (banError) {
+        console.error('Error al banear participante en la base de datos:', banError);
+      }
+    } catch (err) {
+      console.error('Error durante la invalidación de trampa:', err);
+    } finally {
+      // 3. Destruir estado local de sesión y redirigir
+      localStorage.removeItem('uleam_active_session_id');
+      logout();
+      
+      // Redirigir a login con un mensaje específico
+      let msg = 'Has sido descalificado y suspendido del concurso por intento de trampa.';
+      if (reason === 'forced_reload') {
+        msg = 'Se detectó una recarga de página (F5) durante la prueba. Has sido descalificado y suspendido permanentemente del concurso.';
+      } else if (reason === 'paste_attempt') {
+        msg = 'Se detectó un intento de copiar/pegar o cortar texto. Has sido descalificado y suspendido permanentemente del concurso.';
+      } else if (reason === 'mass_insertion') {
+        msg = 'Se detectó una inyección masiva de texto (macro/automatización). Has sido descalificado y suspendido permanentemente del concurso.';
+      }
+      
+      if (typeof window !== 'undefined') {
+        sessionStorage.setItem('uleam_ban_message', msg);
+      }
+      router.push('/');
+    }
+  }, [participant, activeSession, logout, router]);
+
+  // Función para sincronizar backups pendientes almacenados en localStorage
+  const syncPendingBackups = useCallback(async () => {
+    const pendingStr = localStorage.getItem('uleam_pending_results');
+    if (!pendingStr) return;
+
+    let pending = [];
+    try {
+      pending = JSON.parse(pendingStr);
+    } catch (e) {
+      console.error('Error al parsear backups pendientes:', e);
+      return;
+    }
+
+    if (pending.length === 0) return;
+
+    console.log(`Intentando sincronizar ${pending.length} resultados pendientes...`);
+    const remaining = [];
+
+    for (const item of pending) {
+      try {
+        const { error } = await supabase
+          .from('test_sessions')
+          .update(item.metrics)
+          .eq('id', item.sessionId);
+
+        if (error) throw error;
+        console.log(`Sesión ${item.sessionId} sincronizada con éxito.`);
+      } catch (err) {
+        console.error(`Fallo al sincronizar sesión ${item.sessionId}:`, err);
+        remaining.push(item);
+      }
+    }
+
+    if (remaining.length > 0) {
+      localStorage.setItem('uleam_pending_results', JSON.stringify(remaining));
+    } else {
+      localStorage.removeItem('uleam_pending_results');
+      console.log('Todos los resultados pendientes han sido sincronizados.');
+      setErrorMsg('');
+    }
+  }, []);
+
+  // Sincronizar automáticamente al recuperar conexión
+  useEffect(() => {
+    if (!participant) return;
+
+    // Intentar sincronización inicial al cargar
+    syncPendingBackups();
+
+    const handleOnline = () => {
+      console.log('Conexión de red restablecida. Sincronizando resultados pendientes...');
+      syncPendingBackups();
+    };
+
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [participant, syncPendingBackups]);
+
+  // Inicializar estado del participante y recuperar sesiones previas
+  useEffect(() => {
+    if (loading) return;
+    if (!participant) {
+      setIsInitializing(false);
+      return;
+    }
+
+    const initializeState = async () => {
+      setDbLoading(true);
+      setErrorMsg('');
+      try {
+        const activeSessionId = localStorage.getItem('uleam_active_session_id');
+        
+        // 1. Detección y Penalización de Recargas (F5)
+        if (activeSessionId) {
+          const { data: session, error } = await supabase
+            .from('test_sessions')
+            .select('*')
+            .eq('id', activeSessionId)
+            .maybeSingle();
+          if (error) throw error;
+          
+          if (session && !session.completed) {
+            // Banear y descalificar de inmediato
+            await handleInstantDisqualification('forced_reload');
+            setIsInitializing(false);
+            return;
+          }
+          localStorage.removeItem('uleam_active_session_id');
+        }
+
+        // 2. Restauración de Estado General de Sesiones
+        const { data: mySessions, error: sessionFetchError } = await supabase
+          .from('test_sessions')
+          .select('*')
+          .eq('participant_id', participant.id)
+          .order('created_at', { ascending: false });
+
+        if (sessionFetchError) throw sessionFetchError;
+
+        if (mySessions && mySessions.length > 0) {
+          const finalSession = mySessions.find((s) => s.round === 'final');
+          const class2Session = mySessions.find((s) => s.round === 'classification_2');
+          const class1Session = mySessions.find((s) => s.round === 'classification_1');
+
+          if (class1Session && class1Session.completed) {
+            setClass1Score(parseFloat(class1Session.score) || 0);
+          }
+
+          if (finalSession) {
+            setActiveSession(finalSession);
+            if (finalSession.completed) {
+              updateRound('ranking');
+              setStatus('ranking');
+            } else {
+              updateRound('final');
+              setStatus('ready');
+            }
+          } else if (class2Session) {
+            setActiveSession(class2Session);
+            if (class2Session.completed) {
+              updateRound('classification_2');
+              setStatus('waiting_final');
+            } else {
+              updateRound('classification_2');
+              setStatus('ready');
+            }
+          } else if (class1Session) {
+            setActiveSession(class1Session);
+            if (class1Session.completed) {
+              updateRound('classification_2');
+              setStatus('ready');
+            } else {
+              updateRound('classification_1');
+              setStatus('ready');
+            }
+          }
+        } else {
+          updateRound('classification_1');
+          setStatus('ready');
+        }
+      } catch (err) {
+        console.error('Error al inicializar estado del concurso:', err);
+        setErrorMsg('Error al sincronizar el estado del concurso desde el servidor.');
+      } finally {
+        setDbLoading(false);
+        setIsInitializing(false);
+      }
+    };
+
+    initializeState();
+  }, [loading, participant, updateRound]);
+
   // Cargar Ranking en tiempo real cuando corresponda
   const loadLeaderboard = useCallback(async () => {
     setDbLoading(true);
     try {
-      // 1. Obtener todas las sesiones validadas y completadas
       const { data: sessions, error } = await supabase
         .from('test_sessions')
         .select(`
@@ -57,7 +267,6 @@ export default function ConcursoPage() {
 
       if (error) throw error;
 
-      // 2. Agrupar puntuaciones por apodo
       const leaderboardMap = {};
       sessions.forEach((s) => {
         const nick = s.participants?.nickname || 'Anónimo';
@@ -79,7 +288,6 @@ export default function ConcursoPage() {
           leaderboardMap[nick].wpmFinal = parseFloat(s.wpm);
           leaderboardMap[nick].accuracyFinal = parseFloat(s.accuracy);
         } else {
-          // Tomar el mejor score clasificatorio
           if (scoreVal > leaderboardMap[nick].bestClassification) {
             leaderboardMap[nick].bestClassification = scoreVal;
             leaderboardMap[nick].wpmClass = parseFloat(s.wpm);
@@ -88,17 +296,12 @@ export default function ConcursoPage() {
         }
       });
 
-      // 3. Ordenar: primero los finalistas por puntaje de final, luego el resto por clasificatoria
       const sortedLeaderboard = Object.values(leaderboardMap).sort((a, b) => {
-        // Si ambos jugaron la final
         if (a.finalScore !== null && b.finalScore !== null) {
           return b.finalScore - a.finalScore;
         }
-        // Si a jugó la final pero b no
         if (a.finalScore !== null) return -1;
-        // Si b jugó la final pero a no
         if (b.finalScore !== null) return 1;
-        // Si ninguno jugó la final, ordenar por clasificatoria
         return b.bestClassification - a.bestClassification;
       });
 
@@ -118,6 +321,54 @@ export default function ConcursoPage() {
     }
   }, [status, currentRound, loadLeaderboard]);
 
+  // Monitorear si el juez autoriza el ingreso a la gran final
+  useEffect(() => {
+    if (status !== 'waiting_final' || !participant) return;
+    
+    const pollFinalSession = async () => {
+      try {
+        // 1. Ver si tengo una sesión final creada por el juez
+        const { data: myFinalSession, error: myError } = await supabase
+          .from('test_sessions')
+          .select('*')
+          .eq('participant_id', participant.id)
+          .eq('round', 'final')
+          .maybeSingle();
+        
+        if (myError) throw myError;
+        
+        if (myFinalSession) {
+          // ¡Clasificado!
+          setActiveSession(myFinalSession);
+          setIsQualified(true);
+          setStatus('qualified_status');
+          return;
+        }
+        
+        // 2. Ver si ya se habilitó la final para otros (yo quedé fuera)
+        const { data: finalSessions, error: allError } = await supabase
+          .from('test_sessions')
+          .select('id')
+          .eq('round', 'final')
+          .limit(1);
+          
+        if (allError) throw allError;
+        
+        if (finalSessions && finalSessions.length > 0) {
+          // Se cerraron clasificaciones y no tengo sesión final -> Eliminado
+          setIsQualified(false);
+          setStatus('qualified_status');
+        }
+      } catch (err) {
+        console.error('Error al verificar autorización de final:', err);
+      }
+    };
+
+    pollFinalSession();
+    const interval = setInterval(pollFinalSession, 4000);
+    return () => clearInterval(interval);
+  }, [status, participant]);
+
   // Cargar texto de Supabase e iniciar prueba
   const startTest = async () => {
     if (!participant) return;
@@ -127,7 +378,6 @@ export default function ConcursoPage() {
       const isFinalRound = currentRound === 'final';
       const textType = isFinalRound ? 'final' : 'classification';
 
-      // 1. Obtener textos del tipo correspondiente
       const { data: texts, error: textError } = await supabase
         .from('texts')
         .select('*')
@@ -139,11 +389,9 @@ export default function ConcursoPage() {
         throw new Error(`No hay textos cargados para la ronda de tipo: ${textType}`);
       }
 
-      // Seleccionar un texto aleatorio
       const selectedText = texts[Math.floor(Math.random() * texts.length)];
       setActiveText(selectedText);
 
-      // 2. Crear registro de la sesión de prueba en Supabase
       const { data: session, error: sessionError } = await supabase
         .from('test_sessions')
         .insert([
@@ -163,6 +411,9 @@ export default function ConcursoPage() {
 
       if (sessionError) throw sessionError;
 
+      // Almacenar el ID de la sesión activa para detectar recargas forzadas
+      localStorage.setItem('uleam_active_session_id', session.id);
+
       setActiveSession(session);
       setStatus('testing');
     } catch (err) {
@@ -177,27 +428,54 @@ export default function ConcursoPage() {
   const handleTestComplete = async (metrics) => {
     if (!activeSession) return;
     setDbLoading(true);
+
+    if (currentRound === 'classification_1') {
+      setClass1Score(metrics.score);
+    }
+
+    const sessionDataToUpdate = {
+      wpm: metrics.wpm,
+      accuracy: metrics.accuracy,
+      score: metrics.score,
+      keystroke_log: metrics.keystrokeLog,
+      flags: metrics.flags,
+      completed: true,
+      validated: metrics.flags.length === 0, // Auto-validado si no hay advertencias
+    };
+
     try {
       const { data: updated, error: updateError } = await supabase
         .from('test_sessions')
-        .update({
-          wpm: metrics.wpm,
-          accuracy: metrics.accuracy,
-          score: metrics.score,
-          keystroke_log: metrics.keystrokeLog,
-          flags: metrics.flags,
-          completed: true,
-        })
+        .update(sessionDataToUpdate)
         .eq('id', activeSession.id)
         .select()
         .single();
 
       if (updateError) throw updateError;
+      
+      localStorage.removeItem('uleam_active_session_id');
       setActiveSession(updated);
       setStatus('results');
     } catch (err) {
-      console.error('Error al guardar los resultados:', err);
-      alert('Error crítico: No se pudieron guardar tus resultados en la base de datos.');
+      console.error('Error al guardar los resultados, usando backup local:', err);
+      
+      const pendingBackupsStr = localStorage.getItem('uleam_pending_results');
+      const pendingBackups = pendingBackupsStr ? JSON.parse(pendingBackupsStr) : [];
+      pendingBackups.push({
+        sessionId: activeSession.id,
+        metrics: sessionDataToUpdate
+      });
+      localStorage.setItem('uleam_pending_results', JSON.stringify(pendingBackups));
+
+      localStorage.removeItem('uleam_active_session_id');
+
+      const localUpdatedSession = {
+        ...activeSession,
+        ...sessionDataToUpdate
+      };
+      setActiveSession(localUpdatedSession);
+      setStatus('results');
+      setErrorMsg('Tus resultados se guardaron localmente debido a una falla de red. Se subirán automáticamente al recuperar la conexión.');
     } finally {
       setDbLoading(false);
     }
@@ -205,15 +483,12 @@ export default function ConcursoPage() {
 
   // Avanzar flujo al validar
   const handleResultsValidated = async () => {
+    setErrorMsg('');
     if (currentRound === 'classification_1') {
       updateRound('classification_2');
       setStatus('ready');
     } else if (currentRound === 'classification_2') {
-      setStatus('checking_final');
-      // Validar si el participante clasifica al TOP 4
-      const qualified = await checkQualification(participant.id);
-      setIsQualified(qualified);
-      setStatus('qualified_status');
+      setStatus('waiting_final');
     } else if (currentRound === 'final') {
       updateRound('ranking');
       setStatus('ranking');
@@ -240,7 +515,7 @@ export default function ConcursoPage() {
   };
 
   // Renderizados según estado
-  if (loading || (dbLoading && status === 'ready')) {
+  if (loading || (dbLoading && status === 'ready') || isInitializing) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center text-white">
         <div className="w-12 h-12 border-4 border-cyan-400 border-t-transparent rounded-full animate-spin mb-4"></div>
@@ -256,9 +531,9 @@ export default function ConcursoPage() {
       <header className="flex justify-between items-center mb-8 border-b border-white/10 pb-4 select-none">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-white flex items-center gap-2">
-            <span className="text-cyan-400">⚡</span> Concurso Digitación ULEAM
+            <span className="text-cyan-400">⚡</span> Concurso Digitación ULEAM 2026
           </h1>
-          <p className="text-xs text-slate-400">Facultad de Ciencias Informáticas</p>
+          <p className="text-xs text-slate-400">Carrera de Ingeniería en Desarrollo de Software</p>
         </div>
         {participant && (
           <div className="flex items-center gap-4">
@@ -290,6 +565,11 @@ export default function ConcursoPage() {
             <div className="inline-block px-3 py-1 text-xs font-semibold text-cyan-400 bg-cyan-400/10 border border-cyan-400/20 rounded-full mb-4 uppercase tracking-wider">
               Ronda Activa: {currentRound === 'classification_1' ? 'Clasificatoria 1' : currentRound === 'classification_2' ? 'Clasificatoria 2' : 'Gran Final'}
             </div>
+            {currentRound === 'classification_2' && class1Score > 0 && (
+              <div className="mb-4 bg-cyan-500/10 border border-cyan-500/20 rounded-xl p-3 text-xs font-mono text-cyan-300 max-w-xs mx-auto">
+                Puntaje Clasificatoria 1: <span className="font-bold text-white">{class1Score.toFixed(2)}</span>
+              </div>
+            )}
             <h2 className="text-3xl font-extrabold text-white mb-3">¿Listo para comenzar?</h2>
             <p className="text-slate-400 text-sm mb-6 leading-relaxed">
               {currentRound === 'classification_1' && 'Esta es tu primera oportunidad. Tienes 3 minutos para transcribir el texto con el mayor número de pulsaciones y la mejor precisión posible.'}
@@ -311,6 +591,7 @@ export default function ConcursoPage() {
             text={activeText.content}
             durationSeconds={TIMES[currentRound] || 180}
             onComplete={handleTestComplete}
+            onDisqualify={handleInstantDisqualification}
           />
         )}
 
@@ -321,17 +602,29 @@ export default function ConcursoPage() {
             wpm={parseFloat(activeSession.wpm)}
             accuracy={parseFloat(activeSession.accuracy)}
             score={parseFloat(activeSession.score)}
+            accumulatedScore={currentRound === 'classification_2' ? (class1Score + parseFloat(activeSession.score)) : null}
             flags={activeSession.flags}
             onContinue={handleResultsValidated}
           />
         )}
 
-        {/* Estado: Cargando validación de la gran final */}
-        {status === 'checking_final' && (
-          <div className="text-center text-white py-12">
-            <div className="w-12 h-12 border-4 border-cyan-400 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
-            <h3 className="text-lg font-bold">Verificando clasificación a la Final...</h3>
-            <p className="text-xs text-slate-400 mt-1">Comparando puntajes con el resto de participantes.</p>
+        {/* Estado: Sala de Espera de la Final (Polling) */}
+        {status === 'waiting_final' && (
+          <div className="max-w-xl mx-auto w-full text-center bg-white/5 border border-white/10 p-8 rounded-2xl shadow-2xl backdrop-blur-md">
+            <div className="relative w-20 h-20 mx-auto mb-6">
+              <div className="absolute inset-0 border-4 border-cyan-500/20 rounded-full"></div>
+              <div className="absolute inset-0 border-4 border-cyan-400 border-t-transparent rounded-full animate-spin"></div>
+              <div className="absolute inset-0 flex items-center justify-center text-2xl animate-pulse">
+                ⏳
+              </div>
+            </div>
+            <h2 className="text-2xl font-extrabold text-white mb-3">Sala de Espera</h2>
+            <p className="text-slate-300 text-sm mb-4 leading-relaxed">
+              ¡Has completado tus dos intentos!.
+            </p>
+            <p className="text-slate-400 text-xs leading-relaxed bg-black/20 p-4 rounded-xl border border-white/5 font-mono">
+              ¡Por favor, espera a que los demas participantes terminen sus actividades!
+            </p>
           </div>
         )}
 
@@ -345,7 +638,7 @@ export default function ConcursoPage() {
                 </div>
                 <h2 className="text-3xl font-extrabold text-white mb-2">¡Clasificado a la Final!</h2>
                 <p className="text-slate-400 text-sm mb-6 leading-relaxed">
-                  Has quedado en el <strong>TOP 4</strong> (o empatado en el límite) de los mejores puntajes clasificatorios. Prepárate para la ronda decisiva.
+                  Has quedado en el <strong>TOP 4</strong> de los mejores puntajes. Saed te mira orgulloso xd.
                 </p>
                 <button
                   onClick={handleProceedFromQualification}
@@ -379,7 +672,7 @@ export default function ConcursoPage() {
           <div className="w-full bg-white/5 border border-white/10 p-6 rounded-2xl shadow-2xl backdrop-blur-md">
             <div className="flex justify-between items-center mb-6 border-b border-white/5 pb-4">
               <div>
-                <h2 className="text-2xl font-extrabold text-white">Tabla de Líderes (Ranking ULEAM)</h2>
+                <h2 className="text-2xl font-extrabold text-white">(Ranking ULEAM)</h2>
                 <p className="text-xs text-slate-400 mt-1">Puntuaciones oficiales en tiempo real validadas por los jueces.</p>
               </div>
               <button
@@ -472,7 +765,7 @@ export default function ConcursoPage() {
 
       {/* Footer */}
       <footer className="text-center text-[10px] text-slate-500 mt-8 border-t border-white/5 pt-4 select-none">
-        FACCI - ULEAM 2026. Todos los derechos reservados.
+        Jornada Académica - ULEAM 2026 | TEAM los hijos de Andres Bone
       </footer>
 
     </div>

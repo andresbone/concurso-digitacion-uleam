@@ -16,7 +16,7 @@ import { calculateMetrics } from '../lib/scoring';
  * @param {number} props.durationSeconds - Duración de la ronda (en segundos).
  * @param {function} props.onComplete - Retorna las métricas finales al terminar la prueba.
  */
-export default function TypingTest({ text, durationSeconds, onComplete }) {
+export default function TypingTest({ text, durationSeconds, onComplete, onDisqualify }) {
   const {
     currentIndex,
     typedText,
@@ -29,6 +29,13 @@ export default function TypingTest({ text, durationSeconds, onComplete }) {
     addFlag,
     completeTest
   } = useTypingTest(text, durationSeconds);
+
+  // Monitorear banderas para descalificación inmediata por inyección masiva
+  useEffect(() => {
+    if (flags.includes('mass_insertion') && onDisqualify) {
+      onDisqualify('mass_insertion');
+    }
+  }, [flags, onDisqualify]);
 
   const inputRef = useRef(null);
   const textContainerRef = useRef(null);
@@ -56,18 +63,22 @@ export default function TypingTest({ text, durationSeconds, onComplete }) {
     }
   };
 
-  // Prevenir eventos de copia, corte y pegado
+  // Prevenir eventos de copia, corte y pegado y descalificar de inmediato
   const handleCopyCutPaste = (e) => {
     e.preventDefault();
-    addFlag('paste_attempt');
+    if (onDisqualify) {
+      onDisqualify('paste_attempt');
+    }
   };
 
-  // Prevenir comandos de teclado de copiar/pegar
+  // Prevenir comandos de teclado de copiar/pegar y descalificar de inmediato
   const handleKeyDown = (e) => {
     const key = e.key.toLowerCase();
     if (e.ctrlKey && (key === 'v' || key === 'c' || key === 'x')) {
       e.preventDefault();
-      addFlag('paste_attempt');
+      if (onDisqualify) {
+        onDisqualify('paste_attempt');
+      }
     }
   };
 
